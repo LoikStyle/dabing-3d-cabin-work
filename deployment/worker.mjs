@@ -6,6 +6,8 @@ const verifyKeyPath = '/api/community/verify-upload-key';
 const membersPath = '/api/community/members';
 const minePath = '/api/community/mine';
 const templateProfilePath = '/api/community/template-intro';
+const classPositionPath = '/api/class/position/batch';
+const classLivePath = '/api/class/live';
 const identifier = /^[a-f0-9]{32}$/;
 const botId = /^post-[a-f0-9]{32}$/;
 const shapeOptions = new Set(['orb', 'tile', 'cloud', 'pebble', 'drop', 'badge', 'bloom', 'star']);
@@ -330,6 +332,36 @@ async function manageMembers(env, payload) {
   throw new RequestError(400, '请从设置页选择密钥操作。');
 }
 
+export class ClassroomRoom {
+  constructor(state) { this.state = state; this.clients = new Set(); this.latest = null; }
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname === '/publish' && request.method === 'POST') {
+      const payload = await request.json();
+      if (!Number.isSafeInteger(payload.sequence) || !Array.isArray(payload.positions)) return new Response('invalid', {status:400});
+      const previous = await this.state.storage.get('latest');
+      if (previous && payload.sequence <= previous.sequence) return new Response('stale', {status:409});
+      const snapshot = {type:'snapshot',classId:'qieman',sequence:payload.sequence,receivedAt:payload.receivedAt,positions:payload.positions};
+      await this.state.storage.put('latest', snapshot);
+      const packet = JSON.stringify(snapshot);
+      for (const socket of this.clients) { try { socket.send(packet); } catch { this.clients.delete(socket); } }
+      return Response.json({accepted:true});
+    }
+    if (url.pathname === '/live' && request.method === 'GET') {
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair);
+      server.accept();
+      this.clients.add(server);
+      server.addEventListener('close', () => this.clients.delete(server));
+      server.addEventListener('error', () => this.clients.delete(server));
+      const latest = await this.state.storage.get('latest');
+      if (latest) server.send(JSON.stringify(latest));
+      return new Response(null, {status:101, webSocket:client});
+    }
+    return new Response('not found', {status:404});
+  }
+}
+
 export default {
   async fetch(request, env) {
     const {pathname, searchParams} = new URL(request.url);
@@ -345,6 +377,42 @@ export default {
     else if (allowed) headers.set('Access-Control-Allow-Origin', origin);
     const reply = (status, data) => new Response(JSON.stringify(data), {status, headers});
     try {
+      if (pathname === classPositionPath && request.method === 'POST') {
+        const expected = typeof env.CLASS_TRACKER_KEY === 'string' ? env.CLASS_TRACKER_KEY : '';
+        const supplied = request.headers.get('Authorization') || '';
+        if (!expected || !supplied.startsWith('Bearer ') ||
+            !sameDigest(await keyDigest(supplied.slice(7)), await keyDigest(expected))) {
+          throw new RequestError(401, '定位服务未授权。');
+        }
+        const payload = await readJson(request);
+        if (payload.v !== 1 || payload.classId !== 'qieman' ||
+            !Number.isSafeInteger(payload.sequence) || !Array.isArray(payload.positions) ||
+            payload.positions.length > 42) throw new RequestError(400, '位置数据格式无效。');
+        const seen = new Set();
+        for (const item of payload.positions) {
+          if (!item || !Number.isInteger(item.seat) || item.seat < 1 || item.seat > 42 ||
+              seen.has(item.seat) || !Number.isFinite(item.u) || !Number.isFinite(item.v) ||
+              item.u < 0 || item.u > 1 || item.v < 0 || item.v > 1 ||
+              !['seated','standing','walking','unknown','lost'].includes(item.state) ||
+              !Number.isFinite(item.confidence) || item.confidence < 0 || item.confidence > 1) {
+            throw new RequestError(400, '位置数据包含无效座位、坐标或状态。');
+          }
+          seen.add(item.seat);
+        }
+        const id = env.CLASSROOM_ROOMS.idFromName('qieman');
+        const room = env.CLASSROOM_ROOMS.get(id);
+        const forwarded = new Request('https://classroom-room.internal/publish', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({sequence:payload.sequence,positions:payload.positions,receivedAt:Date.now()})
+        });
+        const result = await room.fetch(forwarded);
+        if (!result.ok) throw new RequestError(503, '教室实时服务暂时不可用。');
+        return reply(202, {accepted:true,sequence:payload.sequence});
+      }
+      if (pathname === classLivePath && request.method === 'GET') {
+        const id = env.CLASSROOM_ROOMS.idFromName('qieman');
+        return env.CLASSROOM_ROOMS.get(id).fetch(new Request('https://classroom-room.internal/live' + url.search));
+      }
       const id = pathname.startsWith(botsPath + '/') ? pathname.slice(botsPath.length + 1) : '';
       const isPostRoute = [botsPath, keyPath, verifyKeyPath, membersPath, minePath, templateProfilePath].includes(pathname);
       const isBot = botId.test(id);
